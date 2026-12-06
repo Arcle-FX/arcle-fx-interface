@@ -1751,8 +1751,9 @@ export async function executeBridge(p: { fromNetwork: string; toNetwork: string;
     if (/max fee must be less than amount/i.test(msg)) {
       const chainLabel = from?.label ?? p.fromNetwork;
       throw new Error(
-        `Bridge amount too small. The Orbit Relayer fee (~0.054 USDC) exceeds your transfer amount on ${chainLabel}. ` +
-        `Please enter at least 0.10 USDC and try again.`
+        `Bridge amount too small. The Circle relayer fee for ${chainLabel} → ${to?.label ?? p.toNetwork} exceeds your transfer amount. ` +
+        `Fees depend on the destination: Ethereum is the most expensive (≈0.5–1+ USDC, varies with gas), Base/Arbitrum/Arc are ≈0.05 USDC. ` +
+        `Please enter a larger amount and try again.`
       );
     }
     // CCTPX route error — surface a meaningful message to the user

@@ -84,6 +84,9 @@ export default function BridgeTab() {
   const [balanceT,        setBalanceT]        = useState('—');
   const [balanceLoading,  setBalanceLoading]  = useState(false);
   const [bridgeFee,  setBridgeFee]  = useState('$—');
+  // Set when the live SDK quote shows the relayer/CCTP fee is >= the amount being bridged.
+  // `key` ties the verdict to one exact route+speed+amount so it never goes stale.
+  const [tooSmall, setTooSmall] = useState<{ key: string; fee: number } | null>(null);
   const [bridgeTime, setBridgeTime] = useState('~20 Seconds');
   const [btnLoading, setBtnLoading] = useState(false);
   const [switchRotated, setSwitchRotated] = useState(false);
@@ -248,6 +251,8 @@ export default function BridgeTab() {
             .reduce((acc, f) => acc + (parseFloat(f.amount) || 0), 0);
           const totalFee = sumFees();
           const deducted = sumFees(['provider', 'forwarder']);
+          const quoteKey = `${from.netId}>${to.netId}|${from.token}|${speed}|${clean}`;
+          setTooSmall(deducted >= n ? { key: quoteKey, fee: deducted } : null);
           const unitPrice = prices.ready ? (prices[from.token as PriceToken] ?? 1) : 1;
           setBridgeFee(`~${formatTokenAmount(totalFee)} ${from.token}`);
           setToAmount(formatTokenAmount(Math.max(0, n - deducted)));
@@ -261,7 +266,13 @@ export default function BridgeTab() {
         if (res?.fromAmountUsd) setUsdFromVal(`~${formatUsdValue(Number(res.fromAmountUsd))}`);
         if (res?.toAmountUsd)   setUsdToVal(`~${formatUsdValue(Number(res.toAmountUsd))}`);
         if (res?.estimatedTime) setBridgeTime(res.estimatedTime);
-      } catch { /* keep local estimate */ }
+      } catch (err) {
+        // Keep the local estimate, but remember when the SDK says the amount can't cover the fee.
+        const m = String((err as any)?.message ?? err ?? '');
+        if (isMounted.current && /max fee must be less than amount|amount too small|minimum bridge amount/i.test(m)) {
+          setTooSmall({ key: `${from.netId}>${to.netId}|${from.token}|${speed}|${clean}`, fee: 0 });
+        }
+      }
     }, 600);
   }
 
@@ -300,6 +311,12 @@ export default function BridgeTab() {
   const fromChainIdBridge    = NETWORKS.find(n => n.id === from.netId)?.chainId ?? 0;
   const gaslessFallbackToEoa = sdk.isGaslessMode() && !sdk.isGaslessSupported(fromChainIdBridge) && !/arc/i.test(from.network);
 
+  // Live quote says the relayer/CCTP fee eats the whole amount → block before any wallet popup.
+  const amountTooSmall = !!tooSmall && tooSmall.key === `${from.netId}>${to.netId}|${from.token}|${bridgeSpeed}|${amount}`;
+  const tooSmallLabel  = amountTooSmall && tooSmall!.fee > 0
+    ? `Amount too small (fee ~${formatTokenAmount(tooSmall!.fee)} ${from.token})`
+    : 'Amount too small for network fee';
+
   const bridgeBtnLabel: string =
     !address                           ? 'Connect Wallet'                    :
     tokenUnavailable                   ? `${from.token} not available on ${tokenUnavailableFrom ? from.network : to.network}` :
@@ -307,11 +324,12 @@ export default function BridgeTab() {
     !bridgeAmtValid                    ? 'Invalid amount'                    :
     sameNetwork                        ? 'Select different network'          :
     !bridgeEnough                      ? 'Insufficient balance'              :
+    amountTooSmall                     ? tooSmallLabel                       :
     btnLoading                         ? 'Confirming…'                       :
                                          'Bridge';
   const bridgeBtnDisabled =
     btnLoading ||
-    (!!address && (tokenUnavailable || !bridgeAmtValid || sameNetwork || !bridgeEnough));
+    (!!address && (tokenUnavailable || !bridgeAmtValid || sameNetwork || !bridgeEnough || amountTooSmall));
 
   async function executeBridge() {
     if (!parseAmount(amount)) {
@@ -595,7 +613,7 @@ export default function BridgeTab() {
       const errMsg = isSdkSwitchErr
           ? `Could not switch network automatically. Please switch to ${from.network} in your wallet and try again.`
           : isArcMinAmount
-            ? rawMsg.includes('Bridge amount too small') ? rawMsg : `Bridge amount too small. The Orbit Relayer fee (~0.054 USDC) exceeds your transfer. Please enter at least 0.10 USDC.`
+            ? rawMsg.includes('Bridge amount too small') ? rawMsg : `Bridge amount too small. The network/relayer fee for ${from.network} → ${to.network} exceeds your transfer. Please enter a larger amount.`
             : isRouteUnavailable
               ? `Bridge route for ${from.token} is temporarily unavailable. Please try with USDC or try again later.`
               : isInsufficientBalance
