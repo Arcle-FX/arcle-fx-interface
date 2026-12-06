@@ -119,18 +119,32 @@ function wrapProviderWithAutoAdd(provider: any): any {
     return null;
   }
 
-  // ── Helper: get the active MetaMask chain ID ───────────────────────────────
-  // Direct eth_chainId call — bypasses any cached value.
-  let _cachedChainId: string | null = null;
-  let _chainIdExpiry = 0;
-  async function getActiveChainId(): Promise<string> {
-    const now = Date.now();
-    if (_cachedChainId && now < _chainIdExpiry) return _cachedChainId;
+  // ── Helper: fetch the node-suggested priority fee (tip) ────────────────────
+  // Used on chains where the tip is a REAL cost (Ethereum L1, Base). Returns
+  // null when the RPC does not answer so the caller can apply a safe fallback.
+  async function fetchSuggestedTip(chainId: number): Promise<bigint | null> {
+    const url = _CHAIN_RPC_MAP[chainId];
+    if (!url) return null;
     try {
-      _cachedChainId = await originalRequest({ method: 'eth_chainId' });
-      _chainIdExpiry = now + 5_000; // cache for 5 seconds
-    } catch { _cachedChainId = '0x0'; }
-    return _cachedChainId!;
+      const resp = await fetch(url, {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body:    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_maxPriorityFeePerGas', params: [] }),
+      });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      return data?.result ? BigInt(data.result) : null;
+    } catch { return null; }
+  }
+
+  // ── Helper: get the active wallet chain ID ─────────────────────────────────
+  // Always a live eth_chainId call. The previous 5 s cache could return the
+  // PREVIOUS chain right after ensureOnChain() switched networks (e.g. Arc →
+  // Ethereum), applying the wrong chain's gas logic to the approve/burn tx.
+  async function getActiveChainId(): Promise<string> {
+    try {
+      return await originalRequest({ method: 'eth_chainId' });
+    } catch { return '0x0'; }
   }
 
   const wrappedRequest = async (args: { method: string; params?: any[] }) => {
@@ -226,11 +240,45 @@ function wrapProviderWithAutoAdd(provider: any): any {
           if (tx.type !== '0x0') {
             const freshBaseFee = await fetchFreshBaseFee(activeChainIdNum);
             if (freshBaseFee !== null) {
-              // Arc: USDC-native gas, low but volatile baseFee
-              // Arbitrum: ±1-2% per second — 2× baseFee provides a reliable buffer
-              // Ethereum Mainnet: 12 s block time, slower drift but still safe
-              const PRIORITY_FEE = 2_000_000_000n; // 2 gwei — sufficient for all supported chains
-              const safeMaxFee = freshBaseFee * 2n + PRIORITY_FEE; // 2× baseFee + 2 gwei buffer
+              // ── Per-chain fee policy ─────────────────────────────────────────
+              // ROOT-CAUSE FIX (Ethereum → * bridge failing):
+              //   The old code forced a flat 2 gwei priority fee + baseFee×2 on
+              //   EVERY chain. The wallet only accepts a tx when
+              //   balance ≥ gasLimit × maxFeePerGas, and the Circle SDK pins
+              //   gasLimit to 150k (approve) / 500k (burn). On Ethereum L1 with a
+              //   0.13 gwei baseFee that meant maxFee ≈ 2.26 gwei → the burn tx
+              //   alone "reserved" ~0.0011 ETH (≈ 10-15× the real cost), and the
+              //   tip is a REAL cost on L1 (paid in full). A user with a normal
+              //   ~0.0008 ETH balance saw Approve succeed and then the Burn die
+              //   with "Insufficient native token … to cover gas fees".
+              //   (Reproduced on a mainnet fork: fails with the flat 2 gwei tip,
+              //   passes with the policy below.)
+              //
+              //   • Ethereum (1)  : tip = node suggestion, clamped to 0.1–2 gwei;
+              //                     maxFee = baseFee × 2 + tip.
+              //   • Base / Arbitrum: tip ≈ 0 (L2 sequencers ignore / barely charge
+              //                     it); maxFee = baseFee × 2 + 0.1 gwei headroom
+              //                     (baseFee is only ~0.01–0.03 gwei there).
+              //   • Arc (5042)    : unchanged — flat 2 gwei tip (USDC-native gas,
+              //                     baseFee ≈ 20–25 gwei, the tip is negligible).
+              const GWEI = 1_000_000_000n;
+              let policyTip: bigint;
+              let policyExtra = 0n; // extra absolute headroom on top of baseFee × 2
+
+              if (activeChainIdNum === _ETH_CHAIN_ID) {
+                const suggested = (await fetchSuggestedTip(activeChainIdNum)) ?? 0n;
+                const MIN_TIP = GWEI / 10n;      // 0.1 gwei
+                const MAX_TIP = 2n * GWEI;       // 2 gwei
+                policyTip = suggested < MIN_TIP ? MIN_TIP : suggested > MAX_TIP ? MAX_TIP : suggested;
+              } else if (activeChainIdNum === _ARC_CHAIN_ID) {
+                policyTip = 2n * GWEI;
+              } else {
+                // Arbitrum (42161) and Base (8453)
+                policyTip   = 1_000_000n;        // 0.001 gwei
+                policyExtra = GWEI / 10n;        // 0.1 gwei headroom
+              }
+
+              const safeMaxFee = freshBaseFee * 2n + policyTip + policyExtra;
 
               // Preserve the existing maxFeePerGas if it is already higher
               const existingMaxFee = tx.maxFeePerGas ? BigInt(tx.maxFeePerGas) : 0n;
@@ -239,8 +287,8 @@ function wrapProviderWithAutoAdd(provider: any): any {
               // Preserve the existing priority fee if it is already higher
               const existingPriority = tx.maxPriorityFeePerGas
                 ? BigInt(tx.maxPriorityFeePerGas) : 0n;
-              const finalPriority = existingPriority > PRIORITY_FEE
-                ? existingPriority : PRIORITY_FEE;
+              const finalPriority = existingPriority > policyTip
+                ? existingPriority : policyTip;
 
               // Base Builder Code (ERC-8021): append attribution suffix to Base txs.
               // Contracts ignore the extra bytes; Base's offchain indexer reads it.
@@ -277,6 +325,21 @@ function wrapProviderWithAutoAdd(provider: any): any {
 }
 
 let _kit: AppKit | null = null;
+
+/**
+ * Effective bridge protocol fee in basis points (0 when no fee contract is configured).
+ *
+ * The Circle bridge contract pulls `amount + protocolFee` from the sender
+ * (the fee is charged ON TOP of the amount, not deducted from it), so the UI
+ * must account for it — otherwise "MAX" bridges the approve tx and then the
+ * burn tx reverts with "Insufficient token balance".
+ */
+export function getBridgeFeeBps(): number {
+  const contractAddr = import.meta.env.VITE_CONTRACT_ADDRESS ?? '';
+  if (!isValidAddress(contractAddr)) return 0;
+  const bps = Number(import.meta.env.VITE_BRIDGE_FEE_BPS ?? 5);
+  return Math.min(Math.max(0, isFinite(bps) ? bps : 5), MAX_FEE_BPS);
+}
 
 /** Destroys the current AppKit instance so the next getKit() call creates a fresh one.
  *  Used before spend() to avoid Circle SDK's internal balance cache causing
@@ -750,6 +813,40 @@ export async function connectGasless(chainId?: number): Promise<{ smartAddress: 
     smartAddress: result.smartAccountAddress,
     chainName:    result.chainName,
   };
+}
+
+/**
+ * Returns the adapter that must be used for a bridge whose SOURCE is `chainId`.
+ *
+ * Gasless mode (Circle Paymaster) only exists on Arbitrum / Base. In gasless mode
+ * the default adapter reports the Smart Account address, which the wallet does not
+ * know on Ethereum → the transfer was impossible (the UI used to just block it).
+ * For any source chain without gasless support we transparently fall back to the
+ * plain EOA adapter (normal ETH gas), exactly like the non-gasless flow.
+ */
+async function getBridgeAdapterForSource(chainId: number | undefined): Promise<{
+  adapter: NonNullable<typeof _adapter>;
+  gaslessActive: boolean;
+}> {
+  if (!_adapter) throw new Error('Wallet not connected.');
+  // Unknown source chain → keep the currently active adapter (no behaviour change).
+  const gaslessChain = chainId === undefined || chainId in GASLESS_USDC;
+  if (!_gaslessMode || gaslessChain) {
+    return { adapter: _adapter, gaslessActive: _gaslessMode };
+  }
+
+  // Gasless is on, but the source chain (e.g. Ethereum) can't use it → EOA adapter.
+  if (!_rawAdapter) {
+    const baseProvider = _rawProvider ?? getMetaMaskProvider();
+    if (!baseProvider) throw new Error('No wallet provider found. Please reconnect your wallet.');
+    _rawProvider     = _rawProvider ?? baseProvider;
+    _wrappedProvider = _wrappedProvider ?? wrapProviderWithAutoAdd(baseProvider);
+    _rawAdapter = await createViemAdapterFromProvider({
+      provider:        _wrappedProvider,
+      getPublicClient: getReliablePublicClient,
+    });
+  }
+  return { adapter: _rawAdapter, gaslessActive: false };
 }
 
 /**
@@ -1280,7 +1377,12 @@ export async function fetchTokenBalance(networkId: string, tokenSymbol: string, 
         client.readContract({ address: tokenAddr as `0x${string}`, abi: ERC20_ABI, functionName: 'balanceOf', args: [activeAddr as `0x${string}`] }),
         client.readContract({ address: tokenAddr as `0x${string}`, abi: ERC20_ABI, functionName: 'decimals' }),
       ]);
-      return Number(formatUnits(balance as bigint, decimals as number)).toFixed(4);
+      // TRUNCATE (never round up) to 4 decimals. toFixed(4) rounded e.g.
+      // 1.23456 → "1.2346", so MAX / the balance check could exceed the real
+      // balance and the on-chain burn then reverted with "Insufficient balance".
+      const exact = formatUnits(balance as bigint, decimals as number);
+      const [intPart, fracPart = ''] = exact.split('.');
+      return `${intPart}.${(fracPart + '0000').slice(0, 4)}`;
     } catch {
       // This endpoint failed — try the next URL in the list
     }
@@ -1385,13 +1487,15 @@ export async function estimateBridge(p: { fromNetwork: string; toNetwork: string
   const effectiveMaxFee = undefined; // Always let SDK auto-compute for all chains
 
   try {
-    // Gasless mode: use EOA as recipient so estimate matches actual bridge call
-    const estDestRecipient = _gaslessMode && _eoaAddress ? _eoaAddress as `0x${string}` : undefined;
+    // Gasless mode: use EOA as recipient so estimate matches actual bridge call.
+    // Gasless-unsupported source (Ethereum) → plain EOA adapter, no override needed.
+    const { adapter: estAdapter, gaslessActive: estGasless } = await getBridgeAdapterForSource(from.chainId);
+    const estDestRecipient = estGasless && _eoaAddress ? _eoaAddress as `0x${string}` : undefined;
     return await kit.estimateBridge({
-      from:   { adapter: _adapter, chain: from.sdkBridge },
+      from:   { adapter: estAdapter, chain: from.sdkBridge },
       // useForwarder: true — estimate must match the actual bridge() call parameters.
       to: {
-        adapter: _adapter,
+        adapter: estAdapter,
         chain:   to.sdkBridge,
         useForwarder: true,
         ...(estDestRecipient ? { recipientAddress: estDestRecipient } : {}),
@@ -1410,7 +1514,7 @@ export async function estimateBridge(p: { fromNetwork: string; toNetwork: string
         //     batch TX simulation to time out in MetaMask. Sequential approve→burn required.
         //  5. Gasless mode — ERC-4337 Smart Account adapter bypasses EIP-5792
         //     wallet_sendCalls; batch must be disabled when gasless is active.
-        batchTransactions: !_gaslessMode
+        batchTransactions: !estGasless
           && !_isCoinbaseWallet
           && p.fromNetwork !== 'Arbitrum'
           && p.fromNetwork !== 'Arc'
@@ -1507,7 +1611,12 @@ export async function executeBridge(p: { fromNetwork: string; toNetwork: string;
   //   • In gasless mode the !_gaslessMode guard above already forces false,
   //     so adding !isBaseSource would be redundant and would break the normal
   //     (non-gasless) UX by showing 2 popups instead of 1.
-  const useBatch = !_gaslessMode && !_isCoinbaseWallet && !isArbitrumSource && !isArcSource && !isEthereumSource;
+  //
+  // Adapter selection: when gasless mode is ON but the source chain has no gasless
+  // support (Ethereum), getBridgeAdapterForSource() returns the plain EOA adapter and
+  // gaslessActive=false → the transfer runs with normal ETH gas instead of failing.
+  const { adapter: bridgeAdapter, gaslessActive } = await getBridgeAdapterForSource(from.chainId);
+  const useBatch = !gaslessActive && !_isCoinbaseWallet && !isArbitrumSource && !isArcSource && !isEthereumSource;
 
   // ── Auto-fund Smart Account when gasless is active ──────────────────────
   // The Smart Account (SA) is a different address from the user's MetaMask EOA.
@@ -1515,7 +1624,7 @@ export async function executeBridge(p: { fromNetwork: string; toNetwork: string;
   // autoFundSmartAccount checks the SA balance and, if insufficient, transfers
   // the required USDC from the EOA to the SA automatically (one ETH-gas tx).
   // After the initial funding, all bridge ops from the SA are gasless.
-  if (_gaslessMode && _gaslessAddress && from?.chainId && from?.rpc) {
+  if (gaslessActive && _gaslessAddress && from?.chainId && from?.rpc) {
     await autoFundSmartAccount(
       from.chainId,
       from.rpc,
@@ -1565,18 +1674,18 @@ export async function executeBridge(p: { fromNetwork: string; toNetwork: string;
   //   during connectGasless), we must NOT proceed — without a recipientAddress override
   //   the SDK would mint to the Smart Account on Base, making funds invisible in MetaMask.
   //   Throw an explicit error so the user knows to re-connect rather than lose funds.
-  if (_gaslessMode && !_eoaAddress) {
+  if (gaslessActive && !_eoaAddress) {
     throw new Error(
       'Gasless mode is active but your wallet address (EOA) could not be resolved. ' +
       'Please disable Gasless mode in Settings → Gas Payment → ETH and try again, ' +
       'or reconnect your wallet.'
     );
   }
-  const destRecipient = _gaslessMode && _eoaAddress ? _eoaAddress as `0x${string}` : undefined;
+  const destRecipient = gaslessActive && _eoaAddress ? _eoaAddress as `0x${string}` : undefined;
 
   try {
     result = await kit.bridge({
-      from:   { adapter: _adapter, chain: from.sdkBridge },
+      from:   { adapter: bridgeAdapter, chain: from.sdkBridge },
       // useForwarder: true → Circle's Orbit Relayer handles attestation + mint automatically.
       // The relayer monitors burns on the source chain, fetches Circle's attestation from IRIS,
       // and submits receiveMessage on the destination chain — no user signature needed on dest.
@@ -1590,7 +1699,7 @@ export async function executeBridge(p: { fromNetwork: string; toNetwork: string;
       //      → burnSubmitted flag never fired → Promise.race always timed out
       // Both bugs are now fixed. Orbit Relayer works correctly for all mainnet routes.
       to: {
-        adapter:    _adapter,
+        adapter:    bridgeAdapter,
         chain:      to.sdkBridge,
         useForwarder: true,
         // Gasless mode: SA address would be the recipient without this override.
@@ -1611,9 +1720,19 @@ export async function executeBridge(p: { fromNetwork: string; toNetwork: string;
     // Circle SDK KitError: BALANCE (code 9001) — insufficient balance.
     // In gasless mode this typically means the SA's USDC balance dropped below
     // the bridge amount after the Paymaster gas deduction.
+    // Native-token (gas) shortage — distinct from a USDC shortage. Surface it clearly
+    // instead of the generic message (e.g. Ethereum needs ETH for approve + burn).
+    if (/insufficient native token|cover gas fees|insufficient funds for gas/i.test(msg)) {
+      const chainLabel = from?.label ?? p.fromNetwork;
+      const gasToken   = from?.id === 'Arc' ? 'USDC' : 'ETH';
+      throw new Error(
+        `Not enough ${gasToken} on ${chainLabel} to pay network gas fees. ` +
+        `Please add a little ${gasToken} to your wallet on ${chainLabel} and try again.`
+      );
+    }
     if (/Insufficient.*balance|balance.*insufficient/i.test(msg) || err?.code === 9001) {
       const chainLabel = from?.label ?? p.fromNetwork;
-      const isGasless = !!_gaslessAddress;
+      const isGasless = gaslessActive && !!_gaslessAddress;
       if (isGasless) {
         throw new Error(
           `Insufficient USDC balance on ${chainLabel}. ` +
@@ -1737,8 +1856,8 @@ export async function executeBridge(p: { fromNetwork: string; toNetwork: string;
       // AppKit v1.16: retryContext = { from: adapter, to: adapter } bare adapter instances
       try {
         const retryResult: any = await kit.retryBridge(result, {
-          from: _adapter,
-          to:   _adapter,
+          from: bridgeAdapter,
+          to:   bridgeAdapter,
         } as any);
         // Retry succeeded → use retryResult for the rest of the flow
         result = retryResult;
@@ -1778,9 +1897,14 @@ export async function retryBridge(result: any) {
   // In gasless mode we pass the same adapter for both sides; the SDK re-uses the burn TX context
   // and the recipientAddress was already encoded in the original depositForBurn call on-chain,
   // so retryBridge only needs to re-submit receiveMessage — recipient doesn't change here.
+  // Gasless mode + gasless-unsupported source chain (Ethereum) was bridged with the EOA
+  // adapter, so the retry must use the same one.
+  const srcChainName = String(result?.source?.chain?.chain ?? result?.source?.chain?.name ?? '');
+  const srcNet       = NETWORKS.find(n => n.id === srcChainName || n.label === srcChainName);
+  const { adapter: retryAdapter } = await getBridgeAdapterForSource(srcNet?.chainId);
   return kit.retryBridge(result, {
-    from: _adapter,
-    to:   _adapter,
+    from: retryAdapter,
+    to:   retryAdapter,
   } as any);
 }
 

@@ -19,6 +19,24 @@ import { showToast }         from '../Modals';
 
 type BridgeMode = 'bridge' | 'send';
 
+/**
+ * Estimated completion time shown in the UI.
+ *  • Express (CCTP v2 Fast Transfer): soft finality — Ethereum needs only 2 block
+ *    confirmations (~25-30 s). It is NOT the 65-block (~13 min) standard finality
+ *    the UI used to show for Ethereum.
+ *  • Economy (Standard Transfer): full finality — Ethereum ≈ 13-19 min.
+ */
+function bridgeEta(speed: 'FAST' | 'SLOW', srcNetId: string): string {
+  if (speed === 'FAST') return srcNetId === 'Ethereum' ? '~30 Seconds' : '~20 Seconds';
+  return '~20 Minutes';
+}
+
+/** Rounds DOWN to `dp` decimals (never up), returned as a plain decimal string. */
+function floorTo(n: number, dp: number): string {
+  const f = Math.pow(10, dp);
+  return (Math.floor(n * f + 1e-9) / f).toFixed(dp);
+}
+
 // ── Main component ─────────────────────────────────────────────
 export default function BridgeTab() {
   const { state, dispatch } = useAppContext();
@@ -82,10 +100,10 @@ export default function BridgeTab() {
 
   function handleSpeedChange(speed: 'FAST' | 'SLOW') {
     setBridgeSpeed(speed);
-    const isEthSrc = from.netId === 'Ethereum';
-    setBridgeTime(speed === 'FAST' ? (isEthSrc ? '~13 Minutes' : '~20 Seconds') : '~20 Minutes');
-    if (speed === 'SLOW') setBridgeFee(amount ? '$0.00 (free)' : '$—');
-    else if (amount) applyLocalEstimate(parseFloat(amount));
+    setBridgeTime(bridgeEta(speed, from.netId));
+    // applyLocalEstimate reads `bridgeSpeed` from the closure (stale until re-render), but the
+    // fee/ETA it sets no longer depend on speed — re-quote through the debounced SDK estimate.
+    if (amount) handleAmountChange(amount, speed);
   }
   const approveGuardRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -134,8 +152,7 @@ export default function BridgeTab() {
   useEffect(() => {
     setToAmount(''); setUsdFromVal(''); setUsdToVal('');
     setBridgeFee('$—');
-    const isEthSrc = from.netId === 'Ethereum';
-    setBridgeTime(bridgeSpeed === 'FAST' ? (isEthSrc ? '~13 Minutes' : '~20 Seconds') : '~20 Minutes');
+    setBridgeTime(bridgeEta(bridgeSpeed, from.netId));
     if (amount) {
       const n = parseAmount(amount);
       if (n !== null && n > 0) applyLocalEstimate(n);
@@ -168,7 +185,7 @@ export default function BridgeTab() {
     // reset bridge
     setAmount(''); setToAmount('');
     setUsdFromVal(''); setUsdToVal('');
-    setBridgeFee('$—'); setBridgeTime('~20 Seconds');
+    setBridgeFee('$—'); setBridgeTime(bridgeEta('FAST', from.netId));
     setBridgeSpeed('FAST');
     // reset send
     setSendAmount(''); setSendRecipient('');
@@ -184,31 +201,27 @@ export default function BridgeTab() {
     if (!prices.ready) return;
     const price = prices[from.token as PriceToken] ?? 1;
     const usdIn = val * price;
-    const isFree = bridgeSpeed === 'SLOW';
-    const feePct = isFree ? 0 : 0.0005;
+    // Preliminary figure only (replaced by the SDK quote ~600 ms later). Even Economy is
+    // NOT free: the ArcleFX protocol fee and the Circle relayer fee always apply.
+    const feePct = sdk.getBridgeFeeBps() / 10_000;
     const feeUsd = usdIn * feePct;
     const feeToken = val * feePct;
     setUsdFromVal(`~${formatUsdValue(usdIn)}`);
     setUsdToVal(`~${formatUsdValue(usdIn - feeUsd)}`);
-    setBridgeFee(isFree ? '$0.00 (free)' : `~${formatUsdValue(feeUsd)}`);
+    setBridgeFee(`~${formatUsdValue(feeUsd)}`);
     setToAmount(formatTokenAmount(val - feeToken));
-    // Ethereum SOURCE: CCTP requires 65 block confirmations (~13 min) — Economy mode ~20 min
-    const isEthSource = from.netId === 'Ethereum';
-    setBridgeTime(
-      isFree
-        ? isEthSource ? '~20 Minutes' : '~20 Minutes'
-        : isEthSource ? '~13 Minutes' : '~20 Seconds'
-    );
+    setBridgeTime(bridgeEta(bridgeSpeed, from.netId));
   }
 
-  function handleAmountChange(val: string) {
+  function handleAmountChange(val: string, speedOverride?: 'FAST' | 'SLOW') {
+    const speed = speedOverride ?? bridgeSpeed;
     const clean = sanitizeAmount(val);
     setAmount(clean);
     const n = parseAmount(clean);
     if (n === null) {
       setUsdFromVal(''); setUsdToVal('');
       setBridgeFee('$—'); setToAmount('');
-      setBridgeTime(bridgeSpeed === 'FAST' ? '~20 Seconds' : '~20 Minutes');
+      setBridgeTime(bridgeEta(speed, from.netId));
       return;
     }
     applyLocalEstimate(n);
@@ -219,9 +232,30 @@ export default function BridgeTab() {
       const res: any = await sdk.estimateBridge({
         fromNetwork: from.netId, toNetwork: to.netId, token: from.token, amount: clean,
         maxFeePct: isFinite(slippagePct) && slippagePct > 0 ? slippagePct : undefined,
-        transferSpeed: bridgeSpeed,
+        transferSpeed: speed,
       });
         if (!isMounted.current) return;
+
+        // App Kit's estimateBridge returns `fees: [{ type, token, amount }]`
+        // (provider = CCTP fast fee, forwarder = Circle relayer, kit = ArcleFX fee).
+        // Provider + forwarder are deducted from the bridged amount; the kit fee is
+        // charged on top. The UI used to read non-existent fields (res.fee / res.toAmount)
+        // and therefore ignored the real quote entirely.
+        const feeItems: any[] = Array.isArray(res?.fees) ? res.fees : [];
+        if (feeItems.length > 0) {
+          const sumFees = (types?: string[]) => feeItems
+            .filter(f => !types || types.includes(f.type))
+            .reduce((acc, f) => acc + (parseFloat(f.amount) || 0), 0);
+          const totalFee = sumFees();
+          const deducted = sumFees(['provider', 'forwarder']);
+          const unitPrice = prices.ready ? (prices[from.token as PriceToken] ?? 1) : 1;
+          setBridgeFee(`~${formatTokenAmount(totalFee)} ${from.token}`);
+          setToAmount(formatTokenAmount(Math.max(0, n - deducted)));
+          if (prices.ready) {
+            setUsdToVal(`~${formatUsdValue(Math.max(0, n - deducted) * unitPrice)}`);
+          }
+        }
+
         if (res?.fee)           setBridgeFee(`${res.fee} ${from.token}`);
         if (res?.toAmount)      setToAmount(res.toAmount);
         if (res?.fromAmountUsd) setUsdFromVal(`~${formatUsdValue(Number(res.fromAmountUsd))}`);
@@ -231,17 +265,26 @@ export default function BridgeTab() {
     }, 600);
   }
 
+  // The bridge contract pulls `amount + protocol fee` from the wallet (the fee is charged
+  // ON TOP of the amount). "MAX" therefore must leave room for it, otherwise Approve
+  // succeeds and the Burn reverts with "Insufficient token balance" (reproduced on a fork).
+  const protocolFeeRate = sdk.getBridgeFeeBps() / 10_000;
+
   function setMax() {
     const n = parseFloat(balanceF);
     if (!isFinite(n) || n <= 0) return;
-    handleAmountChange(n.toFixed(4));
+    // balance / (1 + fee), minus a 0.0001 safety margin for fee rounding, floored (never rounded up).
+    const spendable = n / (1 + protocolFeeRate) - 0.0001;
+    if (spendable <= 0) return;
+    handleAmountChange(floorTo(spendable, 4));
   }
 
   // ── Bridge inline validation ──────────────────────────────────
   const bridgeAmtNum   = parseFloat(amount);
   const bridgeAmtValid = isFinite(bridgeAmtNum) && bridgeAmtNum > 0;
   const bridgeBalNum   = parseFloat(balanceF);
-  const bridgeEnough   = bridgeBalNum >= bridgeAmtNum;
+  // amount + protocol fee (charged on top) must fit in the wallet balance.
+  const bridgeEnough   = bridgeBalNum >= bridgeAmtNum * (1 + protocolFeeRate);
   const sameNetwork    = from.netId === to.netId;
 
   // Token availability check: both source and destination must have the token deployed.
@@ -251,14 +294,14 @@ export default function BridgeTab() {
   const tokenUnavailableTo   = TOKEN_ADDRESSES?.[to.netId]?.[to.token]   === null;
   const tokenUnavailable     = tokenUnavailableFrom || tokenUnavailableTo;
 
-  // GasLess on Ethereum source: Circle v0.8 Paymaster requires EIP-7702,
-  // which MetaMask extension does not support for injected (json-rpc) accounts.
+  // GasLess (Circle Paymaster) only exists on Arbitrum / Base. When GasLess is ON and the
+  // source is Ethereum (or Arc) the bridge is NO LONGER blocked: sdk.executeBridge falls back
+  // to the plain wallet (EOA) adapter and pays gas in ETH (USDC on Arc) for that transfer.
   const fromChainIdBridge    = NETWORKS.find(n => n.id === from.netId)?.chainId ?? 0;
-  const gaslessEthBlocked    = sdk.isGaslessMode() && !sdk.isGaslessSupported(fromChainIdBridge) && !/arc/i.test(from.network);
+  const gaslessFallbackToEoa = sdk.isGaslessMode() && !sdk.isGaslessSupported(fromChainIdBridge) && !/arc/i.test(from.network);
 
   const bridgeBtnLabel: string =
     !address                           ? 'Connect Wallet'                    :
-    gaslessEthBlocked                  ? 'GasLess not available on Ethereum' :
     tokenUnavailable                   ? `${from.token} not available on ${tokenUnavailableFrom ? from.network : to.network}` :
     !amount                            ? 'Enter an amount'                   :
     !bridgeAmtValid                    ? 'Invalid amount'                    :
@@ -268,7 +311,7 @@ export default function BridgeTab() {
                                          'Bridge';
   const bridgeBtnDisabled =
     btnLoading ||
-    (!!address && (gaslessEthBlocked || tokenUnavailable || !bridgeAmtValid || sameNetwork || !bridgeEnough));
+    (!!address && (tokenUnavailable || !bridgeAmtValid || sameNetwork || !bridgeEnough));
 
   async function executeBridge() {
     if (!parseAmount(amount)) {
@@ -294,11 +337,15 @@ export default function BridgeTab() {
     }
     if (!address) { dispatch({ type: 'OPEN_MODAL', payload: 'wallet' }); return; }
 
-    // Insufficient balance guard
+    // Insufficient balance guard — amount + protocol fee (charged on top) must fit.
     const bal = parseFloat(balanceF);
     const n   = parseFloat(amount);
-    if (isFinite(bal) && isFinite(n) && bal < n) {
-      dispatch({ type: 'SET_ERROR', payload: `Insufficient balance. Available: ${balanceF} ${from.token}` });
+    if (isFinite(bal) && isFinite(n) && bal < n * (1 + protocolFeeRate)) {
+      dispatch({
+        type: 'SET_ERROR',
+        payload: `Insufficient balance. Available: ${balanceF} ${from.token}. ` +
+                 `The amount plus the ${(protocolFeeRate * 100).toFixed(2)}% bridge fee must fit in your balance.`,
+      });
       dispatch({ type: 'OPEN_MODAL', payload: 'error' });
       return;
     }
@@ -445,7 +492,10 @@ export default function BridgeTab() {
       //   cases — the timer is only a fallback for delayed confirmations.
       //
       // onBurnSubmitted clears this guard — no duplicate dispatches.
-      const approveWaitMs = gaslessActive ? 10_000 : 5_000;
+      // Ethereum L1 (12 s blocks + two manual wallet confirmations) needs far longer than
+      // L2s before it is reasonable to assume the Approve / Burn tx has been mined.
+      const isEthSourceTimer = from.netId === 'Ethereum' && !gaslessForChain;
+      const approveWaitMs = gaslessForChain ? 10_000 : isEthSourceTimer ? 30_000 : 5_000;
       approveGuardRef.current = setTimeout(() => {
         if (bridgeAbortRef.current.cancelled) return;
         dispatch({ type: 'UPDATE_TX_STEP', payload: { index: S.approve, status: 'done' } });
@@ -456,7 +506,7 @@ export default function BridgeTab() {
           dispatch({ type: 'SET_TX_STATUS', payload: { status: 'processing' } });
           dispatch({ type: 'UPDATE_TX_STEP', payload: { index: S.burn,   status: 'done' } });
           dispatch({ type: 'UPDATE_TX_STEP', payload: { index: S.attest, status: 'active' } });
-        }, gaslessActive ? 20_000 : 5_000);
+        }, gaslessForChain ? 20_000 : isEthSourceTimer ? 30_000 : 5_000);
         // Store inner timer in the same ref so Cancel/onBurnSubmitted can clear it too
         approveGuardRef.current = innerTimer;
       }, approveWaitMs);
@@ -519,12 +569,14 @@ export default function BridgeTab() {
       setBridgeFee('$—');
       refreshBridgeBalance();
       // pending = burn submitted, mint will complete automatically; success = fully settled
-      // Ethereum SOURCE: ~13 min (65 blocks) attestation is normal — inform the user
+      // Ethereum SOURCE: Express (fast burn) ≈ 30 s; Economy needs 65 blocks (~13-19 min).
       const isEthSrc = from.netId === 'Ethereum';
       const isArbSrc = from.netId === 'Arbitrum';
       const toastMsg = isPending
         ? isEthSrc
-          ? `${amount} ${from.token} bridge submitted — Ethereum attestation takes ~13 min. Check the explorer.`
+          ? bridgeSpeed === 'SLOW'
+            ? `${amount} ${from.token} bridge submitted — Economy transfers from Ethereum take ~13-19 min. Check the explorer.`
+            : `${amount} ${from.token} bridge submitted — Circle's relayer is minting on ${to.network} (~1-2 min). Check the explorer.`
           : isArbSrc
             ? `${amount} ${from.token} bridge submitted — Orbit Relayer is minting to your wallet on ${to.network} (~1-3 min). Balance will update shortly.`
             : `${amount} ${from.token} → ${toAmount || amount} ${to.token} — Orbit Relayer minting to your wallet on ${to.network}. Check back in ~1-3 min.`
@@ -865,17 +917,18 @@ export default function BridgeTab() {
             </div>
           </div>
 
-      {/* GasLess + Ethereum source warning */}
-      {gaslessEthBlocked && (
+      {/* GasLess is ON but the source chain has no Paymaster → informational only (not blocking) */}
+      {gaslessFallbackToEoa && (
             <div style={{
               display: 'flex', alignItems: 'center', gap: 8,
-              background: 'rgba(239,68,68,0.07)',
-              border: '1px solid rgba(239,68,68,0.2)',
+              background: 'rgba(255,180,0,0.07)',
+              border: '1px solid rgba(255,180,0,0.25)',
               borderRadius: 10, padding: '9px 13px', marginBottom: 12,
               fontSize: '0.82rem', color: 'var(--text-muted)',
             }}>
-              <i className="ph-bold ph-warning" style={{ color: '#ef4444', flexShrink: 0 }} />
-              GasLess is only supported on <strong style={{ color: 'var(--text-main)', margin: '0 3px' }}>Arbitrum</strong> and <strong style={{ color: 'var(--text-main)', margin: '0 3px' }}>Base</strong>. Switch the source network.
+              <i className="ph-bold ph-info" style={{ color: '#ffb400', flexShrink: 0 }} />
+              GasLess works on <strong style={{ color: 'var(--text-main)', margin: '0 3px' }}>Arbitrum</strong> and <strong style={{ color: 'var(--text-main)', margin: '0 3px' }}>Base</strong> only.
+              This transfer is paid with ETH gas from your wallet.
             </div>
           )}
 
